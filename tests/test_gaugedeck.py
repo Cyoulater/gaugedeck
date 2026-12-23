@@ -164,6 +164,12 @@ class HandArrangedDeckTests(unittest.TestCase):
         self.assertEqual(after[:6], before)
         self.assertEqual(after[6][0]["key"], "new")
 
+    def test_pulling_a_gauge_out_of_the_window(self):
+        for x, y in ((450, 300), (-5, 300), (905, 300), (450, -40), (450, 605)):     # inside, or on the title bar
+            self.assertFalse(gd.pulled_out(x, y, 900, 600, 46), (x, y))
+        for x, y in ((-20, 300), (920, 300), (450, -70), (450, 620)):
+            self.assertTrue(gd.pulled_out(x, y, 900, 600, 46), (x, y))
+
     def test_damaged_arrangements_are_dropped(self):
         self.assertEqual(gd.clean_free(self.free), self.free)
         for bad in (None, [], {}, {"pos": {}}, dict(self.free, w=0), dict(self.free, pos={"a": [1, 2]}),

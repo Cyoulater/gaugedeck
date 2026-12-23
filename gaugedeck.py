@@ -2108,6 +2108,12 @@ def free_from_layout(placed, bw, bh, w, h):
             "pos": {g["key"]: [(ox + x * s) / w, (oy + y * s) / h, r * s] for g, x, y, r in placed}}
 
 
+def pulled_out(x, y, w, h, header=0, margin=12):
+    """True when a drag at (x, y) has left the window. The gauges fill w x h; the title bar above
+    them, header pixels tall, still counts as the window."""
+    return x < -margin or y < -header - margin or x > w + margin or y > h + margin
+
+
 def _inside(v, r, size):
     return size / 2.0 if size < 2 * r else max(r, min(size - r, v))
 
@@ -2169,6 +2175,18 @@ def draw_deck(cr, w, h, layout, bh, values, labels, theme, alarms, blink, title,
     cr.set_font_size(30 * title_scale)
     cr.set_source_rgb(*look0.c["red"])
     _centered(cr, (theme.title or TITLE).upper(), bw / 2, bh - 35 * title_scale)
+
+
+def draw_hint(cr, w, h, look, text):
+    """A line of help in a bar across the middle of the window."""
+    size = max(12.0, min(24.0, w / 24.0))
+    cr.rectangle(0, h / 2.0 - size * 1.4, w, size * 2.8)
+    cr.set_source_rgba(*look.c["bg"], 0.88)
+    cr.fill()
+    cr.select_font_face(FONTS[look.s["font"]], 0, 1)
+    cr.set_font_size(size)
+    cr.set_source_rgb(*look.c["text"])
+    _centered(cr, text, w / 2.0, h / 2.0)
 
 
 def draw_solo(cr, w, h, g, v, look, label, alarm, blink, hist=None, dpi=1):
@@ -2731,10 +2749,13 @@ class DeckWindow(BaseWindow):
         super().__init__(app, APP_NAME)
         self.popped = set()        # gauges that are running in their own window
         self.pending = {}          # asked to pop out, not up yet
-        self.area.set_tooltip_text("Drag a gauge to move it. Scroll on it to change its size. "
-                                   "Right-click for more.")
+        self.area.set_tooltip_text("Drag a gauge to move it, or right out of the window to give it "
+                                   "its own. Scroll on it to change its size. Right-click for more.")
         self.free = clean_free(load_state().get("deck_free"))     # arranged by hand, or None for automatic
         self._drag = None          # (gauge, x, y) where a drag started
+        self._grab = (0, 0)        # where the mouse was then
+        self._before = None        # the arrangement to go back to if the gauge is pulled out of the window
+        self._pulling = False
         self._top = None
         self._mouse = (0, 0)
         self._save_source = 0
@@ -2852,6 +2873,9 @@ class DeckWindow(BaseWindow):
 
     def _drag_begin(self, _gesture, x, y):
         self._drag = self._place_at(x, y)
+        self._grab = (x, y)
+        self._before = json.loads(json.dumps(self.free))
+        self._pulling = False
 
     def _drag_update(self, _gesture, dx, dy):
         if not self._drag or (not self.free and math.hypot(dx, dy) < 6) or not self._arrange():
@@ -2862,15 +2886,24 @@ class DeckWindow(BaseWindow):
         if at is None:
             return
         w, h = self.area.get_width(), self.area.get_height()
+        self._pulling = pulled_out(self._grab[0] + dx, self._grab[1] + dy, w, h,
+                                   max(0, self.get_height() - h))
         r = at[2] * min(w / self.free["w"], h / self.free["h"])
         at[0], at[1] = _inside(x + dx, r, w) / w, _inside(y + dy, r, h) / h
         self._layout_cache = None
         self.area.queue_draw()
 
     def _drag_end(self, gesture, dx, dy):
-        if self._drag and self.free:
+        if self._drag and self._pulling:
+            key = self._drag[0]
+            self.free = self._before               # its place on the deck stays as it was, for when it comes back
+            self._layout_cache = None
+            self.popout(key)
+            self.area.queue_draw()
+        elif self._drag and self.free:
             self._save_soon()
         self._drag = None
+        self._pulling = False
 
     def _moved(self, _ctl, x, y):
         self._mouse = (x, y)
@@ -3027,9 +3060,13 @@ class DeckWindow(BaseWindow):
 
     def _draw(self, _area, cr, w, h):
         placed, bw, bh = self.layout(w, h)
+        cr.save()
         draw_deck(cr, w, h, placed, bh, self.values, {}, self.app.theme,
                   self.alerts.active | self.test_flash, self.blink, TITLE, self.history,
                   self.area.get_scale_factor(), bw, self._title_scale(w, h))
+        cr.restore()
+        if self._pulling and self._drag:
+            draw_hint(cr, w, h, self.app.theme.look(None), "Let go to give it its own window")
 
     def _title_scale(self, w, h):
         return self.free["title"] * min(w / self.free["w"], h / self.free["h"]) if self.free else 1.0
