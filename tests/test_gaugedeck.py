@@ -65,6 +65,118 @@ class LayoutTests(unittest.TestCase):
         self.assertIsNone(gd.gauge_at(placed, 270 * s, 150 * s, 540, bh * s, bh))
 
 
+class SpreadOutDeckTests(unittest.TestCase):
+    """The deck window lays its gauges out for its own shape, so many gauges fill a wide window."""
+
+    @staticmethod
+    def scale(bw, bh, w, h):
+        return min(w / bw, h / bh)
+
+    @staticmethod
+    def no_overlap(test, placed):
+        for i, (_a, x1, y1, r1) in enumerate(placed):
+            for _b, x2, y2, r2 in placed[i + 1:]:
+                test.assertTrue(abs(x1 - x2) >= r1 + r2 or abs(y1 - y2) >= r1 + r2, (x1, y1, x2, y2))
+
+    def test_the_default_deck_in_its_default_window_looks_as_before(self):
+        _p, bh = gd.deck_layout(ORIGINAL_EIGHT)
+        placed, bw, height = gd.deck_layout_for(ORIGINAL_EIGHT, 540, bh)
+        self.assertEqual((bw, height), (540, 690))
+        self.assertEqual(placed, gd.deck_layout(ORIGINAL_EIGHT)[0])
+
+    def test_many_gauges_in_a_wide_window_use_wide_rows(self):
+        gauges = [make_gauge(f"s{i}") for i in range(24)]
+        placed, bw, bh = gd.deck_layout_for(gauges, 1920, 1080)
+        rows = len({y for _g, _x, y, _r in placed})
+        self.assertGreaterEqual(len(placed) / rows, 6)            # not three to a row any more
+        _p, old_h = gd.deck_layout(gauges)
+        self.assertGreater(self.scale(bw, bh, 1920, 1080), 1.8 * self.scale(gd.BASE_W, old_h, 1920, 1080))
+        self.no_overlap(self, placed)
+
+    def test_a_tall_narrow_window_stacks_them(self):
+        gauges = [make_gauge(f"s{i}") for i in range(6)]
+        placed, bw, bh = gd.deck_layout_for(gauges, 200, 1200)
+        self.assertLessEqual(len([1 for _g, _x, y, _r in placed if y == placed[0][2]]), 2)
+
+    def test_big_dials_always_fit_inside_the_deck(self):
+        gauges = ORIGINAL_EIGHT[:2] + [make_gauge(f"s{i}") for i in range(3)]
+        for w, h in ((150, 1500), (540, 690), (2500, 400)):
+            placed, bw, bh = gd.deck_layout_for(gauges, w, h)
+            for _g, x, y, r in placed:
+                self.assertGreaterEqual(x - r, 0, (w, h))
+                self.assertLessEqual(x + r, bw, (w, h))
+                self.assertLessEqual(y + r, bh, (w, h))
+            self.no_overlap(self, placed)
+
+    def test_spare_room_spreads_the_dials_out(self):
+        gauges = [make_gauge(f"s{i}") for i in range(3)]
+        placed, bw, bh = gd.deck_layout_for(gauges, 1000, 300)
+        step = placed[1][1] - placed[0][1]
+        self.assertGreater(step, gd.SMALL_STEP)
+        self.assertLessEqual(step, gd.SMALL_STEP * gd.MAX_SPREAD + 1e-9)
+
+    def test_clicks_and_drawing_use_the_spread_out_layout(self):
+        import cairo
+        gauges = [make_gauge(f"s{i}") for i in range(12)]
+        w, h = 1200, 500
+        placed, bw, bh = gd.deck_layout_for(gauges, w, h)
+        s, ox, oy = gd._fit(w, h, bw, bh)
+        for g, x, y, _r in placed:
+            self.assertEqual(gd.gauge_at(placed, ox + x * s, oy + y * s, w, h, bh, bw), g["key"])
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        theme = gd.Theme(os.path.join(_TMP, "spread.json"))
+        gd.draw_deck(cairo.Context(surf), w, h, placed, bh, {}, {}, theme, set(), False, "T", {}, 1, bw)
+
+    def test_an_empty_or_unsized_deck_still_lays_out(self):
+        self.assertEqual(gd.deck_layout_for([], 800, 600), ([], gd.BASE_W, 200))
+        placed, bw, _bh = gd.deck_layout_for(ORIGINAL_EIGHT, 0, 0)
+        self.assertEqual(bw, gd.BASE_W)
+        self.assertEqual(len(placed), 8)
+
+
+class HandArrangedDeckTests(unittest.TestCase):
+    """Gauges dragged and resized by hand."""
+
+    def setUp(self):
+        self.gauges = [make_gauge(f"s{i}") for i in range(6)]
+        placed, bw, bh = gd.deck_layout_for(self.gauges, 900, 600)
+        self.free = gd.free_from_layout(placed, bw, bh, 900, 600)
+
+    def test_starting_to_arrange_moves_nothing(self):
+        placed, bw, bh = gd.deck_layout_for(self.gauges, 900, 600)
+        s, ox, oy = gd._fit(900, 600, bw, bh)
+        for (_g, x, y, r), (_h, fx, fy, fr) in zip(placed, gd.free_layout(self.gauges, self.free, 900, 600)):
+            self.assertAlmostEqual(fx, ox + x * s)
+            self.assertAlmostEqual(fy, oy + y * s)
+            self.assertAlmostEqual(fr, r * s)
+
+    def test_gauges_stay_apart_and_inside_at_any_window_size(self):
+        for w, h in ((1800, 1200), (1800, 600), (450, 600), (300, 200)):
+            placed = gd.free_layout(self.gauges, self.free, w, h)
+            for i, (_g, x, y, r) in enumerate(placed):
+                self.assertTrue(r - .01 <= x <= w - r + .01 and r - .01 <= y <= h - r + .01)
+                for _k, x2, y2, r2 in placed[i + 1:]:
+                    self.assertGreaterEqual(((x - x2) ** 2 + (y - y2) ** 2) ** .5, r + r2 - .01)
+
+    def test_a_new_gauge_gets_a_spot_without_moving_the_others(self):
+        before = gd.free_layout(self.gauges, self.free, 900, 600)
+        after = gd.free_layout(self.gauges + [make_gauge("new")], self.free, 900, 600)
+        self.assertEqual(after[:6], before)
+        self.assertEqual(after[6][0]["key"], "new")
+
+    def test_pulling_a_gauge_out_of_the_window(self):
+        for x, y in ((450, 300), (-5, 300), (905, 300), (450, -40), (450, 605)):     # inside, or on the title bar
+            self.assertFalse(gd.pulled_out(x, y, 900, 600, 46), (x, y))
+        for x, y in ((-20, 300), (920, 300), (450, -70), (450, 620)):
+            self.assertTrue(gd.pulled_out(x, y, 900, 600, 46), (x, y))
+
+    def test_damaged_arrangements_are_dropped(self):
+        self.assertEqual(gd.clean_free(self.free), self.free)
+        for bad in (None, [], {}, {"pos": {}}, dict(self.free, w=0), dict(self.free, pos={"a": [1, 2]}),
+                    dict(self.free, title="x"), dict(self.free, pos={"a": [1, 2, "z"]})):
+            self.assertIsNone(gd.clean_free(bad))
+
+
 class ThemeTests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(_TMP, "t.json")

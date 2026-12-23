@@ -2006,31 +2006,147 @@ def draw_gauge(cr, x, y, r, g, v, look, label=None, alarm=False, blink=False, hi
 
 
 BASE_W = 540
+SMALL_R, BIG_R = 80, 110            # dial half-sizes on the deck
+SMALL_STEP, BIG_STEP = 170, 240     # distance between dial centers in a row
+DECK_EDGE = 15                      # room on the left and right of the rows
+MAX_SPREAD = 1.35                   # how far apart dials may move when the window has room to spare
+MAX_ROW_GAP = 45                    # extra room between rows, at most
 
 
-def _row_xs(n, per):
-    full = {2: [150, 390], 3: [100, 270, 440]}[per]
-    if n == per:
-        return full
-    step = full[1] - full[0]
-    start = BASE_W / 2.0 - step * (n - 1) / 2.0
+def _row_xs(n, step, bw):
+    """Centers for n dials in a row, centered in a deck that is bw wide."""
+    start = bw / 2.0 - step * (n - 1) / 2.0
     return [start + step * i for i in range(n)]
 
 
-def deck_layout(gauges):
-    """Rows of dials: big ones two to a row, small ones three to a row.
-    Returns ([(gauge, x, y, r), ...], height)."""
+def _grid_width(gauges, cols):
+    """How wide the deck is with cols small dials to a row (big dials always fit at least one)."""
+    need = SMALL_STEP * cols
+    if any(g["big"] for g in gauges):
+        need = max(need, BIG_STEP)
+    return need + 2 * DECK_EDGE
+
+
+def _grid(gauges, cols, spread=1.0, row_gap=0.0):
+    """Rows of dials: big ones first, then small ones, cols small dials to a row and as many
+    big ones as fit in the same width. spread pulls the dials in a row further apart and row_gap
+    adds room between rows. Returns ([(gauge, x, y, r), ...], width, height)."""
+    inner = _grid_width(gauges, cols) - 2 * DECK_EDGE
+    bw = inner * spread + 2 * DECK_EDGE
+    big_cols = max(1, int(inner // BIG_STEP))
     placed, y, last_r = [], 0, None
-    for items, per, r in (([g for g in gauges if g["big"]], 2, 110),
-                          ([g for g in gauges if not g["big"]], 3, 80)):
+    for items, per, r, step in (([g for g in gauges if g["big"]], big_cols, BIG_R, BIG_STEP),
+                                ([g for g in gauges if not g["big"]], cols, SMALL_R, SMALL_STEP)):
         for i in range(0, len(items), per):
             row = items[i:i + per]
-            y = 40 + r if last_r is None else y + last_r + 20 + r
+            y = 40 + row_gap + r if last_r is None else y + last_r + 20 + row_gap + r
             last_r = r
-            for g, x in zip(row, _row_xs(len(row), per)):
+            for g, x in zip(row, _row_xs(len(row), step * spread, bw)):
                 placed.append((g, x, y, r))
-    height = 200 if last_r is None else y + last_r + 70
+    height = 200 if last_r is None else y + last_r + 70 + row_gap
+    return placed, bw, height
+
+
+def _row_count(gauges, cols):
+    big = sum(1 for g in gauges if g["big"])
+    big_cols = max(1, int((_grid_width(gauges, cols) - 2 * DECK_EDGE) // BIG_STEP))
+    return -(-big // big_cols) + -(-(len(gauges) - big) // cols)
+
+
+def deck_layout(gauges):
+    """The deck at its natural shape: big dials two to a row, small ones three to a row.
+    Returns ([(gauge, x, y, r), ...], height); the width is BASE_W."""
+    placed, _bw, height = _grid(gauges, 3)
     return placed, height
+
+
+def deck_layout_for(gauges, w, h):
+    """The deck laid out for a window w x h pixels: picks how many dials go in a row so they come
+    out as big as the window allows, then spreads them out over any room that is left, so a wide
+    window gets wide rows instead of one narrow column in the middle.
+    Returns ([(gauge, x, y, r), ...], width, height) in deck units."""
+    if not gauges or w <= 0 or h <= 0:
+        placed, height = deck_layout(gauges)
+        return placed, BASE_W, height
+    small = sum(1 for g in gauges if not g["big"])
+    big = len(gauges) - small
+    most = max(3, small, -(-big * BIG_STEP // SMALL_STEP))
+    best = None
+    for cols in range(1, most + 1):
+        _p, bw, bh = _grid(gauges, cols)
+        s = min(w / bw, h / bh)
+        if best is None or s > best[0] + 1e-9:       # ties keep the narrower deck
+            best = (s, cols, bw, bh)
+    s, cols, bw, bh = best
+    spread = max(1.0, min(MAX_SPREAD, ((w / s) - 2 * DECK_EDGE) / (bw - 2 * DECK_EDGE)))
+    rows = max(1, _row_count(gauges, cols))
+    row_gap = max(0.0, min(MAX_ROW_GAP, ((h / s) - bh) / (rows + 1)))
+    return _grid(gauges, cols, spread, row_gap)
+
+
+# --- the deck arranged by hand: gauges dragged around and resized one at a time
+MIN_FREE_R = 28                     # smallest a gauge can be made, in pixels
+
+
+def clean_free(d):
+    """A hand-made arrangement from state.json with anything damaged dropped, or None.
+    {"w", "h": window size it was made at, "title": title scale, "pos": {key: [x, y, r]}} where x and y
+    are fractions of the window and r is in pixels at that window size."""
+    if not isinstance(d, dict) or not isinstance(d.get("pos"), dict):
+        return None
+    if not all(_is_num(d.get(k)) and d[k] > 0 for k in ("w", "h", "title")):
+        return None
+    pos = {k: [float(n) for n in v] for k, v in d["pos"].items()
+           if isinstance(v, list) and len(v) == 3 and all(_is_num(n) for n in v) and v[2] > 0}
+    return {"w": float(d["w"]), "h": float(d["h"]), "title": float(d["title"]), "pos": pos} if pos else None
+
+
+def free_from_layout(placed, bw, bh, w, h):
+    """Turn what is on screen now into a hand-made arrangement, so nothing jumps when a drag starts."""
+    s, ox, oy = _fit(w, h, bw, bh)
+    return {"w": float(w), "h": float(h), "title": s,
+            "pos": {g["key"]: [(ox + x * s) / w, (oy + y * s) / h, r * s] for g, x, y, r in placed}}
+
+
+def pulled_out(x, y, w, h, header=0, margin=12):
+    """True when a drag at (x, y) has left the window. The gauges fill w x h; the title bar above
+    them, header pixels tall, still counts as the window."""
+    return x < -margin or y < -header - margin or x > w + margin or y > h + margin
+
+
+def _inside(v, r, size):
+    return size / 2.0 if size < 2 * r else max(r, min(size - r, v))
+
+
+def _open_spot(taken, r, w, h):
+    """The emptiest place for a gauge that was not there when the deck was arranged."""
+    best = None
+    for iy in range(13):
+        for ix in range(21):
+            x, y = _inside(w * ix / 20.0, r, w), _inside(h * iy / 12.0, r, h)
+            room = min((math.hypot(x - tx, y - ty) - tr - r for _g, tx, ty, tr in taken), default=0)
+            if best is None or room > best[0] + 1e-6:
+                best = (room, x, y)
+    return best[1], best[2]
+
+
+def free_layout(gauges, free, w, h):
+    """A hand-made arrangement drawn at w x h: places stretch with the window and sizes follow it,
+    so gauges that were apart stay apart. Returns [(gauge, x, y, r), ...] in window pixels."""
+    s = min(w / free["w"], h / free["h"])
+    placed, new = [], []
+    for g in gauges:
+        at = free["pos"].get(g["key"])
+        if at is None:
+            new.append(g)
+            continue
+        r = min(at[2] * s, min(w, h) / 2.0)
+        placed.append((g, _inside(at[0] * w, r, w), _inside(at[1] * h, r, h), r))
+    sizes = sorted(r for _g, _x, _y, r in placed) or [min(w, h) / 6.0]
+    for g in new:
+        r = sizes[len(sizes) // 2]
+        placed.append((g, *_open_spot(placed, r, w, h), r))
+    return placed
 
 
 def _fit(w, h, bw, bh):
@@ -2038,26 +2154,39 @@ def _fit(w, h, bw, bh):
     return s, (w - bw * s) / 2.0, (h - bh * s) / 2.0
 
 
-def draw_deck(cr, w, h, layout, bh, values, labels, theme, alarms, blink, title, history=None, dpi=1):
+def draw_deck(cr, w, h, layout, bh, values, labels, theme, alarms, blink, title, history=None, dpi=1,
+              bw=BASE_W, title_scale=1.0):
     look0 = theme.look(None)
     _draw_background(cr, w, h, look0)
-    s, ox, oy = _fit(w, h, BASE_W, bh)
+    s, ox, oy = _fit(w, h, bw, bh)
     cr.translate(ox, oy)
     cr.scale(s, s)
     if not layout:
         cr.select_font_face(FONTS[look0.s["font"]], 0, 1)
         cr.set_font_size(22)
         cr.set_source_rgb(*look0.c["dim"])
-        _centered(cr, "All gauges are in their own windows", BASE_W / 2, bh / 2)
+        _centered(cr, "All gauges are in their own windows", bw / 2, bh / 2)
     for g, x, y, r in layout:
         key = g["key"]
         on = key in alarms or (key + "_stop") in alarms
         draw_gauge(cr, x, y, r, g, values.get(key), theme.look(key),
                    theme.label(key) or labels.get(key), on, blink, (history or {}).get(key), dpi)
     cr.select_font_face(TITLE_FONTS[look0.s["font"]], 0, 1)
-    cr.set_font_size(30)
+    cr.set_font_size(30 * title_scale)
     cr.set_source_rgb(*look0.c["red"])
-    _centered(cr, (theme.title or TITLE).upper(), BASE_W / 2, bh - 35)
+    _centered(cr, (theme.title or TITLE).upper(), bw / 2, bh - 35 * title_scale)
+
+
+def draw_hint(cr, w, h, look, text):
+    """A line of help in a bar across the middle of the window."""
+    size = max(12.0, min(24.0, w / 24.0))
+    cr.rectangle(0, h / 2.0 - size * 1.4, w, size * 2.8)
+    cr.set_source_rgba(*look.c["bg"], 0.88)
+    cr.fill()
+    cr.select_font_face(FONTS[look.s["font"]], 0, 1)
+    cr.set_font_size(size)
+    cr.set_source_rgb(*look.c["text"])
+    _centered(cr, text, w / 2.0, h / 2.0)
 
 
 def draw_solo(cr, w, h, g, v, look, label, alarm, blink, hist=None, dpi=1):
@@ -2134,11 +2263,11 @@ def draw_strip(cr, w, h, gauges, values, labels, theme, alarms, blink, vertical)
             cr.fill()
 
 
-def gauge_at(layout, px, py, w, h, bh):
+def gauge_at(layout, px, py, w, h, bh, bw=BASE_W):
     """The gauge under a click at (px, py) in window pixels, or None."""
-    s, ox, oy = _fit(w, h, BASE_W, bh)
+    s, ox, oy = _fit(w, h, bw, bh)
     x, y = (px - ox) / s, (py - oy) / s
-    for g, gx, gy, r in layout:
+    for g, gx, gy, r in reversed(layout):          # the last one drawn is on top
         if abs(x - gx) <= r * 1.05 and abs(y - gy) <= r * 1.05:
             return g["key"]
     return None
@@ -2301,7 +2430,10 @@ def deck_has_launcher():
     """True when this system has a launcher file for the deck, so it can be pinned to a dock.
     Gio.DesktopAppInfo only exists on Linux; without this check the main menu failed to open on Windows."""
     info = getattr(Gio, "DesktopAppInfo", None)
-    return bool(info and info.new(desktop_id_for("deck")))
+    try:
+        return bool(info and info.new(desktop_id_for("deck")))
+    except TypeError:                    # some PyGObject versions raise when there is no such launcher
+        return False
 
 
 def _apps_dir():
@@ -2617,10 +2749,19 @@ class DeckWindow(BaseWindow):
         super().__init__(app, APP_NAME)
         self.popped = set()        # gauges that are running in their own window
         self.pending = {}          # asked to pop out, not up yet
-        self.area.set_tooltip_text("Right-click a gauge to move it into its own window")
+        self.area.set_tooltip_text("Drag a gauge to move it, or right out of the window to give it "
+                                   "its own. Scroll on it to change its size. Right-click for more.")
+        self.free = clean_free(load_state().get("deck_free"))     # arranged by hand, or None for automatic
+        self._drag = None          # (gauge, x, y) where a drag started
+        self._grab = (0, 0)        # where the mouse was then
+        self._before = None        # the arrangement to go back to if the gauge is pulled out of the window
+        self._pulling = False
+        self._top = None
+        self._mouse = (0, 0)
+        self._save_source = 0
         self._layout_cache = None
-        placed, bh = self.layout()
-        self.set_default_size(int(BASE_W * SCALE), int(bh * SCALE))
+        self._layout_size = None
+        self.set_default_size(*self.starting_size())
 
         header = Gtk.HeaderBar()
         self.menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic")
@@ -2633,6 +2774,24 @@ class DeckWindow(BaseWindow):
         click.connect("pressed", self._right_click)
         self.area.add_controller(click)
 
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        drag.connect("drag-begin", self._drag_begin)
+        drag.connect("drag-update", self._drag_update)
+        drag.connect("drag-end", self._drag_end)
+        self.area.add_controller(drag)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._moved)
+        self.area.add_controller(motion)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._scrolled)
+        self.area.add_controller(scroll)
+
+        _add_action(self, "gauge-bigger", lambda key: self.resize_gauges([key], 1.2), param=True)
+        _add_action(self, "gauge-smaller", lambda key: self.resize_gauges([key], 1 / 1.2), param=True)
+        _add_action(self, "all-bigger", lambda: self.resize_gauges(self.shown_keys(), 1.15))
+        _add_action(self, "all-smaller", lambda: self.resize_gauges(self.shown_keys(), 1 / 1.15))
+        _add_action(self, "line-up", self.line_up)
         _add_action(self, "popout", self.popout, param=True)
         _add_action(self, "customize", self.app.show_customize, param=True)
         _add_action(self, "pin", self.pin_gauge, param=True)
@@ -2659,18 +2818,141 @@ class DeckWindow(BaseWindow):
     def shown_keys(self):
         return {g["key"] for g in enabled_gauges()} - self.popped - set(self.pending)
 
-    def layout(self):
-        shown = [g for g in enabled_gauges() if g["key"] in self.shown_keys()]
-        self._layout_cache = deck_layout(shown)
+    def shown_gauges(self):
+        keys = self.shown_keys()
+        return [g for g in enabled_gauges() if g["key"] in keys]
+
+    def starting_size(self):
+        """A first window size: the natural deck, widened into more columns when many gauges are
+        shown so the window doesn't open as one tall column."""
+        size = win_state("deck").get("size")
+        if isinstance(size, list) and len(size) == 2 and all(_is_num(n) and n >= 100 for n in size):
+            return int(size[0]), int(size[1])
+        shown = self.shown_gauges()
+        if len(shown) <= 8:
+            _placed, bh = deck_layout(shown)
+            return int(BASE_W * SCALE), int(bh * SCALE)
+        _placed, bw, bh = deck_layout_for(shown, 1600, 1000)
+        return int(bw * SCALE), int(bh * SCALE)
+
+    def layout(self, w=None, h=None):
+        """(placed, deck width, deck height) for the drawing area, worked out again when its size
+        or the shown gauges change."""
+        w = w or self.area.get_width()
+        h = h or self.area.get_height()
+        if self._layout_cache is None or self._layout_size != (w, h):
+            if self.free and w > 0 and h > 0:
+                placed = free_layout(self.shown_gauges(), self.free, w, h)
+                s = min(w / self.free["w"], h / self.free["h"])
+                for g, x, y, r in placed:             # a gauge that was just added keeps the spot it got
+                    self.free["pos"].setdefault(g["key"], [x / w, y / h, r / s])
+                placed.sort(key=lambda p: p[0]["key"] == self._top)      # the one last touched is on top
+                self._layout_cache = (placed, w, h)
+            else:
+                self._layout_cache = deck_layout_for(self.shown_gauges(), w, h)
+            self._layout_size = (w, h)
         return self._layout_cache
 
+    # --- arranging by hand
+    def _arrange(self):
+        """Switch to a hand-made arrangement, starting from what is on screen."""
+        if not self.free:
+            w, h = self.area.get_width(), self.area.get_height()
+            placed, bw, bh = self.layout(w, h)
+            if placed and w > 0 and h > 0:
+                self.free = free_from_layout(placed, bw, bh, w, h)
+                self._layout_cache = None
+        return self.free is not None
+
+    def _place_at(self, px, py):
+        w, h = self.area.get_width(), self.area.get_height()
+        placed, bw, bh = self.layout(w, h)
+        key = gauge_at(placed, px, py, w, h, bh, bw)
+        s, ox, oy = _fit(w, h, bw, bh)
+        return next(((key, ox + x * s, oy + y * s) for g, x, y, _r in placed if g["key"] == key), None)
+
+    def _drag_begin(self, _gesture, x, y):
+        self._drag = self._place_at(x, y)
+        self._grab = (x, y)
+        self._before = json.loads(json.dumps(self.free))
+        self._pulling = False
+
+    def _drag_update(self, _gesture, dx, dy):
+        if not self._drag or (not self.free and math.hypot(dx, dy) < 6) or not self._arrange():
+            return                                      # a click with a slight wobble is not a drag
+        key, x, y = self._drag
+        self._top = key
+        at = self.free["pos"].get(key)
+        if at is None:
+            return
+        w, h = self.area.get_width(), self.area.get_height()
+        self._pulling = pulled_out(self._grab[0] + dx, self._grab[1] + dy, w, h,
+                                   max(0, self.get_height() - h))
+        r = at[2] * min(w / self.free["w"], h / self.free["h"])
+        at[0], at[1] = _inside(x + dx, r, w) / w, _inside(y + dy, r, h) / h
+        self._layout_cache = None
+        self.area.queue_draw()
+
+    def _drag_end(self, gesture, dx, dy):
+        if self._drag and self._pulling:
+            key = self._drag[0]
+            self.free = self._before               # its place on the deck stays as it was, for when it comes back
+            self._layout_cache = None
+            self.popout(key)
+            self.area.queue_draw()
+        elif self._drag and self.free:
+            self._save_soon()
+        self._drag = None
+        self._pulling = False
+
+    def _moved(self, _ctl, x, y):
+        self._mouse = (x, y)
+
+    def _scrolled(self, _ctl, _dx, dy):
+        hit = self._place_at(*self._mouse)
+        if not hit or not dy:
+            return False
+        self._top = hit[0]
+        self.resize_gauges([hit[0]], 1.08 ** -max(-3.0, min(3.0, dy)))
+        return True
+
+    def resize_gauges(self, keys, factor):
+        if not self._arrange():
+            return
+        w, h = self.area.get_width(), self.area.get_height()
+        s = min(w / self.free["w"], h / self.free["h"])
+        most = max(MIN_FREE_R, min(w, h) / 2.0)
+        for key in keys:
+            at = self.free["pos"].get(key)
+            if at:
+                at[2] = max(MIN_FREE_R, min(most, at[2] * s * factor)) / s
+        self._layout_cache = None
+        self.area.queue_draw()
+        self._save_soon()
+
+    def line_up(self):
+        """Back to neat rows that fill the window by themselves."""
+        self.free = None
+        self._layout_cache = None
+        self.area.queue_draw()
+        self._save_soon()
+
+    def _save_soon(self):
+        if not self._save_source:
+            self._save_source = GLib.timeout_add(400, self._save_arrangement)
+
+    def _save_arrangement(self):
+        self._save_source = 0
+        st = load_state()
+        st.pop("deck_free", None)
+        if self.free:
+            st["deck_free"] = self.free
+        save_state(st)
+        return False
+
     def _relayout(self):
-        old_h = self._layout_cache[1] if self._layout_cache else None
-        placed, bh = self.layout()
+        self._layout_cache = None
         self.refresh_want()
-        if old_h and old_h != bh and not self.is_maximized() and not self.is_fullscreen():
-            w = max(self.get_width(), 200)
-            self.set_default_size(w, int(w * bh / BASE_W) + 46)
         self.area.queue_draw()
 
     def _solo_up(self, key):
@@ -2740,6 +3022,12 @@ class DeckWindow(BaseWindow):
         if self.popped:
             sec.append("Bring all gauges back", "win.recall")
         m.append_section(None, sec)
+        size = Gio.Menu()
+        size.append("Make all gauges bigger", "win.all-bigger")
+        size.append("Make all gauges smaller", "win.all-smaller")
+        if self.free:
+            size.append("Line the gauges up again", "win.line-up")
+        m.append_section(None, size)
         sec2 = Gio.Menu()
         if deck_has_launcher():
             sec2.append("Unpin from dock" if is_pinned(desktop_id_for("deck")) else "Pin to dock", "win.pin-deck")
@@ -2748,11 +3036,14 @@ class DeckWindow(BaseWindow):
         button.set_menu_model(m)
 
     def _right_click(self, gesture, n, x, y):
-        key = gauge_at(self._layout_cache[0], x, y, self.area.get_width(), self.area.get_height(),
-                       self._layout_cache[1])
+        w, h = self.area.get_width(), self.area.get_height()
+        placed, bw, bh = self.layout(w, h)
+        key = gauge_at(placed, x, y, w, h, bh, bw)
         m = Gio.Menu()
         if key:
             name = self.app.display_label(key)
+            m.append_item(_menu_item(f"Make {name} bigger", "win.gauge-bigger", key))
+            m.append_item(_menu_item(f"Make {name} smaller", "win.gauge-smaller", key))
             m.append_item(_menu_item(f"Pop out {name} into its own window", "win.popout", key))
             m.append_item(_menu_item(f"Customize {name}…", "win.customize", key))
             if not DEMO:
@@ -2763,15 +3054,31 @@ class DeckWindow(BaseWindow):
             m.append_item(_menu_item("Customize look…", "win.customize", ""))
             if self.popped:
                 m.append("Bring all gauges back", "win.recall")
+        if self.free:
+            m.append("Line the gauges up again", "win.line-up")
         self.show_menu(m, x, y)
 
     def _draw(self, _area, cr, w, h):
-        placed, bh = self._layout_cache
+        placed, bw, bh = self.layout(w, h)
+        cr.save()
         draw_deck(cr, w, h, placed, bh, self.values, {}, self.app.theme,
                   self.alerts.active | self.test_flash, self.blink, TITLE, self.history,
-                  self.area.get_scale_factor())
+                  self.area.get_scale_factor(), bw, self._title_scale(w, h))
+        cr.restore()
+        if self._pulling and self._drag:
+            draw_hint(cr, w, h, self.app.theme.look(None), "Let go to give it its own window")
+
+    def _title_scale(self, w, h):
+        return self.free["title"] * min(w / self.free["w"], h / self.free["h"]) if self.free else 1.0
 
     def _on_close(self, win):
+        if self._save_source:
+            GLib.source_remove(self._save_source)
+            self._save_arrangement()
+        if not self.is_maximized() and not self.is_fullscreen():
+            size = self.get_default_size()               # GTK keeps this at the size the person left it
+            if size[0] > 0 and size[1] > 0:
+                save_win_state("deck", size=[size[0], size[1]])
         self.peers.close()
         REG.disconnect(self._sensors_changed)
         return super()._on_close(win)
