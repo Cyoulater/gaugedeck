@@ -134,6 +134,43 @@ class SpreadOutDeckTests(unittest.TestCase):
         self.assertEqual(len(placed), 8)
 
 
+class HandArrangedDeckTests(unittest.TestCase):
+    """Gauges dragged and resized by hand."""
+
+    def setUp(self):
+        self.gauges = [make_gauge(f"s{i}") for i in range(6)]
+        placed, bw, bh = gd.deck_layout_for(self.gauges, 900, 600)
+        self.free = gd.free_from_layout(placed, bw, bh, 900, 600)
+
+    def test_starting_to_arrange_moves_nothing(self):
+        placed, bw, bh = gd.deck_layout_for(self.gauges, 900, 600)
+        s, ox, oy = gd._fit(900, 600, bw, bh)
+        for (_g, x, y, r), (_h, fx, fy, fr) in zip(placed, gd.free_layout(self.gauges, self.free, 900, 600)):
+            self.assertAlmostEqual(fx, ox + x * s)
+            self.assertAlmostEqual(fy, oy + y * s)
+            self.assertAlmostEqual(fr, r * s)
+
+    def test_gauges_stay_apart_and_inside_at_any_window_size(self):
+        for w, h in ((1800, 1200), (1800, 600), (450, 600), (300, 200)):
+            placed = gd.free_layout(self.gauges, self.free, w, h)
+            for i, (_g, x, y, r) in enumerate(placed):
+                self.assertTrue(r - .01 <= x <= w - r + .01 and r - .01 <= y <= h - r + .01)
+                for _k, x2, y2, r2 in placed[i + 1:]:
+                    self.assertGreaterEqual(((x - x2) ** 2 + (y - y2) ** 2) ** .5, r + r2 - .01)
+
+    def test_a_new_gauge_gets_a_spot_without_moving_the_others(self):
+        before = gd.free_layout(self.gauges, self.free, 900, 600)
+        after = gd.free_layout(self.gauges + [make_gauge("new")], self.free, 900, 600)
+        self.assertEqual(after[:6], before)
+        self.assertEqual(after[6][0]["key"], "new")
+
+    def test_damaged_arrangements_are_dropped(self):
+        self.assertEqual(gd.clean_free(self.free), self.free)
+        for bad in (None, [], {}, {"pos": {}}, dict(self.free, w=0), dict(self.free, pos={"a": [1, 2]}),
+                    dict(self.free, title="x"), dict(self.free, pos={"a": [1, 2, "z"]})):
+            self.assertIsNone(gd.clean_free(bad))
+
+
 class ThemeTests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(_TMP, "t.json")

@@ -60,6 +60,9 @@ LibreHardwareMonitor's web server uses another port, set `lhm_url=http://localho
 in the `config` file there. To uninstall, use Settings, Apps.
 
 ## Using it
+- **Move and resize the gauges:** drag any gauge where you want it, and scroll on it (or right-click it)
+  to make it bigger or smaller. Make the window bigger and they spread out with it. The arrangement is
+  remembered. "Line the gauges up again" in the menu puts them back in neat rows.
 - **Right-click a gauge** to pop it out into its own window, change just that gauge, or pin it to
   the dock. Each popped-out gauge is its own program with its own dock icon and a live number
   on the icon (on Ubuntu's dock).
